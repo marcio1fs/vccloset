@@ -1,0 +1,44 @@
+{
+  "name": "vccloset",
+  "private": true,
+  "version": "2.0.0",
+  "description": "VC Closet — Plataforma E-commerce de Moda Feminina com Painel Administrativo & SQLite",
+  "type": "module",
+  "scripts": {
+    "dev": "NODE_NO_WARNINGS=1 tsx server/index.ts",
+    "build": "tsc -b && vite build",
+    "start": "NODE_ENV=production NODE_NO_WARNINGS=1 tsx server/index.ts",
+    "db:migrate": "NODE_NO_WARNINGS=1 tsx server/migrate-neon.ts",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "clsx": "^2.1.1",
+    "dotenv": "^18.0.10",
+    "express": "^5.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "lucide-react": "^0.511.0",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.6.0",
+    "tailwind-merge": "^3.3.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/express": "^5.0.2",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.7",
+    "tsx": "^4.19.4",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5"
+  }
+}
