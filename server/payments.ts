@@ -5,14 +5,14 @@ import {
   recordWebhookEvent,
   savePaymentTransactionRecord,
   settlePaymentWebhookAtomic,
-} from './db.ts';
+} from './db';
 import {
   OrderDTO,
   PaymentConfigStatusDTO,
   PaymentGatewayProvider,
   PaymentTransactionDTO,
   PaymentTransactionStatus,
-} from '../src/types/shop.ts';
+} from '../src/types/shop';
 
 // =============================================================================
 // BANCO CENTRAL DO BRASIL (BCB) EMVCo BR CODE + CRC16-CCITT GENERATOR

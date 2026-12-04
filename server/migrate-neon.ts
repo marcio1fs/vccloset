@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { initDatabase } from './db.ts';
+import { initDatabase } from './db';
 
 async function run() {
   console.log('🚀 Iniciando verificação e migração do banco Neon PostgreSQL...');

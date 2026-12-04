@@ -25,9 +25,24 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Falha na autenticação.');
+
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        token?: string;
+        admin?: { name: string; email: string; role: string };
+      } = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+
+      if (!res.ok || !data.token || !data.admin) {
+        setError(
+          data.error ||
+            `Não foi possível autenticar (HTTP ${res.status}). Verifique a conexão com a API.`
+        );
         return;
       }
       onLoginSuccess(data.token, data.admin);
@@ -82,15 +97,25 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess }) => {
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+          <form
+            onSubmit={handleSubmit}
+            autoComplete="on"
+            className="mt-5 space-y-4"
+          >
             <div>
-              <label className="text-xs font-semibold text-[#1B1715] block mb-1.5">
+              <label
+                htmlFor="admin-login-email"
+                className="text-xs font-semibold text-[#1B1715] block mb-1.5"
+              >
                 E-mail Corporativo
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#6E655F] absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
+                  id="admin-login-email"
+                  name="email"
                   type="email"
+                  autoComplete="username"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -100,13 +125,19 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess }) => {
             </div>
 
             <div>
-              <label className="text-xs font-semibold text-[#1B1715] block mb-1.5">
+              <label
+                htmlFor="admin-login-password"
+                className="text-xs font-semibold text-[#1B1715] block mb-1.5"
+              >
                 Senha de Acesso
               </label>
               <div className="relative">
                 <KeyRound className="w-4 h-4 text-[#6E655F] absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
+                  id="admin-login-password"
+                  name="password"
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}

@@ -1,14 +1,14 @@
 import 'dotenv/config';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import {
   CATEGORY_LABELS,
   INITIAL_STOCK_BY_PRODUCT,
   PRODUCTS,
-} from '../src/data/catalog.ts';
+} from '../src/data/catalog';
 import {
   ALL_SIZES,
   CategorySlug,
@@ -28,9 +28,22 @@ import {
   SizeCode,
   TrackingStepDTO,
   WebhookEventDTO,
-} from '../src/types/shop.ts';
+} from '../src/types/shop';
+import { NEON_SCHEMA_SQL } from './schema-sql';
+import { memStore } from './memory-store';
 
 const { Pool } = pg;
+
+interface SqliteStatementLike {
+  run: (...params: unknown[]) => unknown;
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+}
+
+interface SqliteDbLike {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatementLike;
+}
 
 export interface DatabaseStatusInfo {
   configuredProvider: 'neon-postgresql' | 'sqlite-local';
@@ -46,10 +59,33 @@ export interface DatabaseStatusInfo {
 }
 
 let pgPool: pg.Pool | null = null;
-let sqliteDb: DatabaseSync | null = null;
+let sqliteDb: SqliteDbLike | null = null;
 let activeEngine: 'postgresql' | 'sqlite-fallback' = 'sqlite-fallback';
+let backendDriver: 'postgresql' | 'sqlite' | 'memory' = 'memory';
 let fallbackReason: string | null = null;
 let lastCheckedAt = new Date().toISOString();
+
+function resolveDatabaseUrl(): string | undefined {
+  const candidate =
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.NEON_DATABASE_URL ||
+    process.env.DATABASE_URL_UNPOOLED;
+  if (!candidate) return undefined;
+
+  // Clean common copy-paste artifacts from Neon / Vercel dashboards (e.g. `psql 'postgresql://...'` or quotes)
+  let cleaned = candidate.trim();
+  if (/^psql\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^psql\s+/i, '').trim();
+  }
+  if (
+    (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+    (cleaned.startsWith('"') && cleaned.endsWith('"'))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned || undefined;
+}
 
 function parseSafePgMeta(rawUrl?: string) {
   if (!rawUrl || !/^postgres(ql)?:\/\//i.test(rawUrl)) {
@@ -71,7 +107,37 @@ function parseSafePgMeta(rawUrl?: string) {
   }
 }
 
-function buildNeonPool(rawUrl: string): pg.Pool {
+function buildNeonPool(
+  rawUrl: string,
+  mode: 'strict' | 'compat' = 'strict'
+): pg.Pool {
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+
+  if (mode === 'compat') {
+    // Compatibility TLS handshake: strip sslmode/channel_binding query overrides so node-postgres TLS works across all OpenSSL builds
+    let compatUrl = rawUrl;
+    try {
+      const parsed = new URL(rawUrl);
+      parsed.searchParams.delete('channel_binding');
+      parsed.searchParams.delete('sslmode');
+      compatUrl = parsed.toString();
+    } catch {
+      compatUrl = rawUrl
+        .replace(/([?&])channel_binding=[^&]*&?/gi, '$1')
+        .replace(/([?&])sslmode=[^&]*&?/gi, '$1')
+        .replace(/[?&]$/, '');
+    }
+    return new Pool({
+      connectionString: compatUrl,
+      ssl: { rejectUnauthorized: false },
+      max: isServerless ? 3 : 10,
+      idleTimeoutMillis: isServerless ? 10000 : 30000,
+      connectionTimeoutMillis: 9000,
+    });
+  }
+
   const normalizedUrl = rawUrl.replace(
     /sslmode=require\b/i,
     'sslmode=verify-full'
@@ -83,28 +149,35 @@ function buildNeonPool(rawUrl: string): pg.Pool {
     ssl: { rejectUnauthorized: true },
     // Required by node-postgres (`pg`) when Neon enforces channel_binding=require (SCRAM-SHA-256-PLUS)
     ...({ enableChannelBinding: useChannelBinding } as Record<string, unknown>),
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 4500,
+    max: isServerless ? 3 : 10,
+    idleTimeoutMillis: isServerless ? 10000 : 30000,
+    connectionTimeoutMillis: 8000,
   });
 }
 
 export function getNeonSchemaSql(): string {
-  const sqlPath = path.resolve(process.cwd(), 'db/neon-schema.sql');
-  if (fs.existsSync(sqlPath)) {
-    return fs.readFileSync(sqlPath, 'utf-8');
+  try {
+    const sqlPath = path.resolve(process.cwd(), 'db/neon-schema.sql');
+    if (fs.existsSync(sqlPath)) {
+      const diskSql = fs.readFileSync(sqlPath, 'utf-8');
+      if (diskSql.trim()) return diskSql;
+    }
+  } catch {
+    // Ignore filesystem errors in read-only / bundled serverless environments
   }
-  return '';
+  return NEON_SCHEMA_SQL;
 }
 
 export function getDatabaseStatus(): DatabaseStatusInfo {
-  const rawUrl = process.env.DATABASE_URL;
+  const rawUrl = resolveDatabaseUrl();
   const meta = parseSafePgMeta(rawUrl);
   return {
     configuredProvider: meta ? 'neon-postgresql' : 'sqlite-local',
     activeEngine,
     host: meta?.host ?? null,
-    database: meta?.database ?? 'vccloset.sqlite',
+    database:
+      meta?.database ??
+      (backendDriver === 'memory' ? 'memory-serverless' : 'vccloset.sqlite'),
     user: meta?.user ?? null,
     sslEnabled: meta?.sslEnabled ?? false,
     channelBinding: meta?.channelBinding ?? false,
@@ -115,35 +188,53 @@ export function getDatabaseStatus(): DatabaseStatusInfo {
 }
 
 export async function initDatabase(): Promise<DatabaseStatusInfo> {
-  const rawUrl = process.env.DATABASE_URL?.trim();
+  const rawUrl = resolveDatabaseUrl();
   lastCheckedAt = new Date().toISOString();
 
   if (rawUrl && /^postgres(ql)?:\/\//i.test(rawUrl)) {
     try {
       if (pgPool) {
         await pgPool.end().catch(() => {});
+        pgPool = null;
       }
-      pgPool = buildNeonPool(rawUrl);
-      await pgPool.query('SELECT 1');
+      try {
+        pgPool = buildNeonPool(rawUrl, 'strict');
+        await pgPool.query('SELECT 1');
+      } catch (strictErr) {
+        // Retry once with standard TLS compatibility mode (handles OpenSSL / channel_binding nuances on serverless runtimes)
+        if (pgPool) {
+          await pgPool.end().catch(() => {});
+          pgPool = null;
+        }
+        console.warn(
+          '⚠️ Handshake estrito falhou, tentando modo TLS compatível com Neon:',
+          strictErr instanceof Error ? strictErr.message : String(strictErr)
+        );
+        pgPool = buildNeonPool(rawUrl, 'compat');
+        await pgPool.query('SELECT 1');
+      }
+
       await initPostgresSchemaAndSeed(pgPool);
       activeEngine = 'postgresql';
+      backendDriver = 'postgresql';
       fallbackReason = null;
       console.log('🐘 Conectado ao banco Neon PostgreSQL com sucesso!');
       return getDatabaseStatus();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      fallbackReason = `Ambiente atual sem rota externa TCP/5432 para Neon (${msg}). Espelho local SQLite ativado automaticamente para manter o preview funcionando; em produção/máquina local o Neon PostgreSQL assume automaticamente.`;
-      console.warn('⚠️ Neon PostgreSQL indisponível neste container:', msg);
+      fallbackReason = `Conexão PostgreSQL indisponível (${msg}). Fallback local ativado automaticamente para manter a loja online; verifique DATABASE_URL nas variáveis de ambiente.`;
+      console.warn('⚠️ Neon PostgreSQL indisponível neste ambiente:', msg);
       if (pgPool) {
         await pgPool.end().catch(() => {});
         pgPool = null;
       }
     }
   } else {
-    fallbackReason = 'DATABASE_URL PostgreSQL não definida; usando SQLite local.';
+    fallbackReason =
+      'DATABASE_URL PostgreSQL não definida neste ambiente; usando armazenamento local de contingência.';
   }
 
-  initSqliteFallback();
+  await initSqliteFallback();
   activeEngine = 'sqlite-fallback';
   return getDatabaseStatus();
 }
@@ -295,20 +386,56 @@ async function initPostgresSchemaAndSeed(pool: pg.Pool): Promise<void> {
 // SQLITE LOCAL MIRROR INITIALIZATION (FALLBACK FOR ISOLATED PREVIEW SANDBOX)
 // =============================================================================
 
-function getSqlite(): DatabaseSync {
+function getSqlite(): SqliteDbLike {
   if (!sqliteDb) {
-    initSqliteFallback();
+    throw new Error('SQLite engine not initialized');
   }
-  return sqliteDb!;
+  return sqliteDb;
 }
 
-function initSqliteFallback(): void {
-  if (sqliteDb) return;
-  const dataDir = path.resolve(process.cwd(), 'data');
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
+function resolveWritableSqlitePath(): string {
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+  if (isServerless) {
+    return path.join(os.tmpdir(), 'vccloset.sqlite');
   }
-  sqliteDb = new DatabaseSync(path.join(dataDir, 'vccloset.sqlite'));
+  try {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    fs.accessSync(dataDir, fs.constants.W_OK);
+    return path.join(dataDir, 'vccloset.sqlite');
+  } catch {
+    return path.join(os.tmpdir(), 'vccloset.sqlite');
+  }
+}
+
+async function initSqliteFallback(): Promise<void> {
+  if (sqliteDb) {
+    backendDriver = 'sqlite';
+    return;
+  }
+
+  try {
+    // Dynamic import avoids top-level ERR_UNKNOWN_BUILTIN_MODULE on Node < 22.5 (e.g. Vercel Node 20.x)
+    const sqliteModuleName = 'node' + ':sqlite';
+    const sqliteMod = (await import(sqliteModuleName)) as {
+      DatabaseSync: new (filename: string) => SqliteDbLike;
+    };
+    const dbFilePath = resolveWritableSqlitePath();
+    sqliteDb = new sqliteMod.DatabaseSync(dbFilePath);
+    backendDriver = 'sqlite';
+  } catch (err) {
+    console.warn(
+      'ℹ️ node:sqlite indisponível neste runtime Node; ativando memStore em memória:',
+      err instanceof Error ? err.message : String(err)
+    );
+    sqliteDb = null;
+    backendDriver = 'memory';
+    return;
+  }
   sqliteDb.exec('PRAGMA journal_mode = WAL;');
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
 
@@ -697,6 +824,9 @@ export async function findAdminByEmail(email: string): Promise<{
     );
     return res.rows[0] || null;
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.findAdmin(email);
+  }
 
   const row = getSqlite()
     .prepare(
@@ -826,6 +956,9 @@ export async function getAllProducts(onlyActive = false): Promise<Product[]> {
       )
     );
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getProducts(onlyActive);
+  }
 
   const db = getSqlite();
   const query = onlyActive
@@ -936,6 +1069,8 @@ export async function createProductRecord(input: {
     } finally {
       client.release();
     }
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.createProduct(input);
   } else {
     const db = getSqlite();
     db.exec('BEGIN');
@@ -1065,6 +1200,8 @@ export async function updateProductRecord(
     } finally {
       client.release();
     }
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.updateProduct(id, input);
   } else {
     const db = getSqlite();
     db.exec('BEGIN');
@@ -1146,6 +1283,8 @@ export async function updateProductInventoryRecord(
     } finally {
       client.release();
     }
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.updateInventory(id, stockBySize);
   } else {
     const db = getSqlite();
     db.exec('BEGIN');
@@ -1181,6 +1320,8 @@ export async function toggleProductActiveRecord(
       'UPDATE products SET is_active = NOT is_active, updated_at = NOW() WHERE id = $1',
       [id]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.toggleProductActive(id);
   } else {
     getSqlite()
       .prepare(
@@ -1195,6 +1336,8 @@ export async function toggleProductActiveRecord(
 export async function deleteProductRecord(id: string): Promise<void> {
   if (activeEngine === 'postgresql' && pgPool) {
     await pgPool.query('DELETE FROM products WHERE id = $1', [id]);
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.deleteProduct(id);
   } else {
     getSqlite().prepare('DELETE FROM products WHERE id = ?').run(id);
   }
@@ -1218,6 +1361,9 @@ export async function getCoupons(onlyActive = false): Promise<CouponItem[]> {
           ? r.created_at.toISOString()
           : String(r.created_at),
     }));
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getCoupons(onlyActive);
   }
 
   const sql = onlyActive
@@ -1255,6 +1401,8 @@ export async function createCouponRecord(input: {
        VALUES ($1, $2, $3, $4, TRUE, 0, NOW())`,
       [input.code, input.discountPercent, input.minSubtotal, input.description]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.createCoupon(input);
   } else {
     getSqlite()
       .prepare(`
@@ -1278,6 +1426,8 @@ export async function toggleCouponRecord(code: string): Promise<CouponItem[]> {
       'UPDATE coupons SET is_active = NOT is_active WHERE code = $1',
       [code.toUpperCase()]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.toggleCoupon(code);
   } else {
     getSqlite()
       .prepare(
@@ -1293,6 +1443,8 @@ export async function deleteCouponRecord(code: string): Promise<CouponItem[]> {
     await pgPool.query('DELETE FROM coupons WHERE code = $1', [
       code.toUpperCase(),
     ]);
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.deleteCoupon(code);
   } else {
     getSqlite()
       .prepare('DELETE FROM coupons WHERE code = ?')
@@ -1559,6 +1711,20 @@ export async function getOrders(): Promise<OrderDTO[]> {
         ...enrichment,
       };
     });
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getRawOrders().map((o) => ({
+      ...o,
+      ...buildTrackingEnrichment({
+        status: o.status,
+        paymentMethod: o.paymentMethod,
+        shippingMethod: o.shippingMethod,
+        trackingCode: o.trackingCode,
+        customerAddress: o.customerAddress,
+        createdAt: o.createdAt,
+        updatedAt: o.updatedAt,
+      }),
+    }));
   }
 
   const db = getSqlite();
@@ -1832,6 +1998,25 @@ export async function createOrderAtomic(payload: {
     } finally {
       client.release();
     }
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    const res = memStore.createOrder({
+      orderId,
+      customerName: payload.customerName,
+      customerPhone: payload.customerPhone,
+      customerEmail: payload.customerEmail,
+      cleanCpf,
+      customerCep: payload.customerCep,
+      customerAddress: payload.customerAddress,
+      paymentMethod: payload.paymentMethod,
+      shippingMethod: payload.shippingMethod,
+      shippingCost: payload.shippingCost,
+      couponCode: payload.couponCode,
+      initialStatus,
+      items: payload.items,
+    });
+    if (!res.ok) return res;
+    const allOrders = await getOrders();
+    return { ok: true, order: allOrders.find((o) => o.id === orderId) || res.order };
   } else {
     const db = getSqlite();
     db.exec('BEGIN IMMEDIATE');
@@ -2044,6 +2229,12 @@ export async function updateOrderAtomic(
     } finally {
       client.release();
     }
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.updateOrder(id, {
+      status: nextStatus,
+      trackingCode: nextTracking,
+      notes: nextNotes,
+    });
   } else {
     const db = getSqlite();
     db.exec('BEGIN');
@@ -2097,6 +2288,9 @@ export async function getRestockRequests(): Promise<RestockRequestDTO[]> {
           : String(r.created_at),
     }));
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getRestocks();
+  }
 
   const rows = getSqlite()
     .prepare(
@@ -2135,6 +2329,8 @@ export async function createRestockRequestRecord(input: {
        VALUES ($1, $2, $3, $4, FALSE, NOW())`,
       [input.productId, input.productName, input.size, input.customerContact]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.addRestock(input);
   } else {
     getSqlite()
       .prepare(`
@@ -2159,6 +2355,8 @@ export async function markRestockNotifiedRecord(
       'UPDATE restock_requests SET notified = TRUE WHERE id = $1',
       [id]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.markRestock(id);
   } else {
     getSqlite()
       .prepare('UPDATE restock_requests SET notified = 1 WHERE id = ?')
@@ -2200,6 +2398,8 @@ export async function saveMediaAssetRecord(input: {
         input.binaryBase64,
       ]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.saveMedia(input);
   } else {
     getSqlite()
       .prepare(`
@@ -2250,6 +2450,9 @@ export async function getMediaAssetBinary(id: string): Promise<{
       buffer: Buffer.from(row.binary_base64, 'base64'),
     };
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getMediaBinary(id);
+  }
 
   const row = getSqlite()
     .prepare(
@@ -2284,6 +2487,9 @@ export async function listMediaAssets(): Promise<MediaAssetDTO[]> {
           : String(r.created_at),
     }));
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.listMedia();
+  }
 
   const rows = getSqlite()
     .prepare(
@@ -2317,6 +2523,8 @@ export async function listMediaAssets(): Promise<MediaAssetDTO[]> {
 export async function deleteMediaAssetRecord(id: string): Promise<void> {
   if (activeEngine === 'postgresql' && pgPool) {
     await pgPool.query('DELETE FROM media_assets WHERE id = $1', [id]);
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.deleteMedia(id);
   } else {
     getSqlite().prepare('DELETE FROM media_assets WHERE id = ?').run(id);
   }
@@ -2330,6 +2538,9 @@ export async function getStorageSettingsMap(): Promise<Record<string, string>> {
       map[r.key] = r.value;
     }
     return map;
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getStorageSettings();
   }
 
   const rows = getSqlite()
@@ -2354,6 +2565,10 @@ export async function saveStorageSettingsMap(
         [k, v]
       );
     }
+    return;
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.saveStorageSettings(entries);
     return;
   }
 
@@ -2528,6 +2743,21 @@ export async function createExchangeRequestRecord(input: {
         reversePostageCode,
       ]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.addExchange(order.id, {
+      id,
+      orderId: order.id,
+      customerName: order.customerName,
+      customerContact: contact,
+      productName: input.productName,
+      currentSize: input.currentSize,
+      desiredSize: input.desiredSize,
+      requestType: input.requestType,
+      reason: input.reason.trim(),
+      status: 'solicitado',
+      reversePostageCode,
+      createdAt: now,
+    });
   } else {
     getSqlite()
       .prepare(`
@@ -2579,6 +2809,8 @@ export async function updateExchangeRequestStatusRecord(
       'UPDATE exchange_requests SET status = $1 WHERE id = $2',
       [status, id]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.updateExchangeStatus(id, status);
   } else {
     getSqlite()
       .prepare('UPDATE exchange_requests SET status = ? WHERE id = ?')
@@ -2609,6 +2841,25 @@ export async function savePaymentTransactionRecord(input: {
   paidAt?: string | null;
 }): Promise<PaymentTransactionDTO> {
   const now = new Date().toISOString();
+  const dto: PaymentTransactionDTO = {
+    id: input.id,
+    orderId: input.orderId,
+    gateway: input.gateway,
+    externalId: input.externalId,
+    method: input.method,
+    amount: input.amount,
+    installments: input.installments,
+    status: input.status,
+    pixQrCodeBase64: input.pixQrCodeBase64 || null,
+    pixCopyPaste: input.pixCopyPaste || null,
+    pixExpiresAt: input.pixExpiresAt || null,
+    cardBrand: input.cardBrand || null,
+    cardLast4: input.cardLast4 || null,
+    authorizationCode: input.authorizationCode || null,
+    isSandbox: input.isSandbox,
+    paidAt: input.paidAt || null,
+    createdAt: now,
+  };
 
   if (activeEngine === 'postgresql' && pgPool) {
     await pgPool.query(
@@ -2636,6 +2887,8 @@ export async function savePaymentTransactionRecord(input: {
         input.paidAt || null,
       ]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.savePaymentTx(dto);
   } else {
     getSqlite()
       .prepare(`
@@ -2667,25 +2920,7 @@ export async function savePaymentTransactionRecord(input: {
       );
   }
 
-  return {
-    id: input.id,
-    orderId: input.orderId,
-    gateway: input.gateway,
-    externalId: input.externalId,
-    method: input.method,
-    amount: input.amount,
-    installments: input.installments,
-    status: input.status,
-    pixQrCodeBase64: input.pixQrCodeBase64 || null,
-    pixCopyPaste: input.pixCopyPaste || null,
-    pixExpiresAt: input.pixExpiresAt || null,
-    cardBrand: input.cardBrand || null,
-    cardLast4: input.cardLast4 || null,
-    authorizationCode: input.authorizationCode || null,
-    isSandbox: input.isSandbox,
-    paidAt: input.paidAt || null,
-    createdAt: now,
-  };
+  return dto;
 }
 
 export async function getPaymentByOrderId(
@@ -2699,6 +2934,9 @@ export async function getPaymentByOrderId(
     return res.rows[0]
       ? mapPaymentRow(res.rows[0] as Record<string, unknown>)
       : null;
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.findPaymentTx(orderId);
   }
 
   const row = getSqlite()
@@ -2722,6 +2960,9 @@ export async function findPaymentTransactionFlexible(
       ? mapPaymentRow(res.rows[0] as Record<string, unknown>)
       : null;
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.findPaymentTx(identifier);
+  }
 
   const row = getSqlite()
     .prepare(
@@ -2742,6 +2983,9 @@ export async function listPaymentTransactions(
       [limit]
     );
     return res.rows.map((r) => mapPaymentRow(r as Record<string, unknown>));
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.listPaymentTx(limit);
   }
 
   const rows = getSqlite()
@@ -2778,6 +3022,8 @@ export async function settlePaymentWebhookAtomic(input: {
        WHERE id = $4`,
       [input.newStatus, paidAt, authCode, existing.id]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.updatePaymentTx(existing.id, input.newStatus, paidAt, authCode);
   } else {
     getSqlite()
       .prepare(`
@@ -2832,6 +3078,16 @@ export async function recordWebhookEvent(input: {
     .toString(36)
     .slice(2, 6)}`.toUpperCase();
   const now = new Date().toISOString();
+  const evDto: WebhookEventDTO = {
+    id,
+    gateway: input.gateway,
+    eventType: input.eventType,
+    externalId: input.externalId,
+    orderId: input.orderId,
+    signatureValid: input.signatureValid,
+    processedStatus: input.processedStatus,
+    createdAt: now,
+  };
 
   if (activeEngine === 'postgresql' && pgPool) {
     await pgPool.query(
@@ -2849,6 +3105,8 @@ export async function recordWebhookEvent(input: {
         input.payloadJson || null,
       ]
     );
+  } else if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.addWebhook(evDto);
   } else {
     getSqlite()
       .prepare(`
@@ -2869,16 +3127,7 @@ export async function recordWebhookEvent(input: {
       );
   }
 
-  return {
-    id,
-    gateway: input.gateway,
-    eventType: input.eventType,
-    externalId: input.externalId,
-    orderId: input.orderId,
-    signatureValid: input.signatureValid,
-    processedStatus: input.processedStatus,
-    createdAt: now,
-  };
+  return evDto;
 }
 
 export async function listWebhookEvents(
@@ -2902,6 +3151,9 @@ export async function listWebhookEvents(
           ? r.created_at.toISOString()
           : String(r.created_at),
     }));
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.listWebhooks(limit);
   }
 
   const rows = getSqlite()
@@ -2928,6 +3180,9 @@ export async function getPaymentSettingsMap(): Promise<Record<string, string>> {
     }
     return map;
   }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    return memStore.getPaymentSettings();
+  }
 
   const rows = getSqlite()
     .prepare('SELECT key, value FROM payment_settings')
@@ -2951,6 +3206,10 @@ export async function savePaymentSettingsMap(
         [k, v]
       );
     }
+    return;
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.savePaymentSettings(entries);
     return;
   }
 

@@ -327,6 +327,7 @@ export const AdminMediaTab: React.FC<AdminMediaTabProps> = ({
                   </label>
                   <input
                     type="password"
+                    autoComplete="new-password"
                     value={cloudinaryApiSecret}
                     onChange={(e) => setCloudinaryApiSecret(e.target.value)}
                     placeholder="••••••••••••"
@@ -391,6 +392,7 @@ export const AdminMediaTab: React.FC<AdminMediaTabProps> = ({
                   </label>
                   <input
                     type="password"
+                    autoComplete="new-password"
                     value={s3SecretAccessKey}
                     onChange={(e) => setS3SecretAccessKey(e.target.value)}
                     placeholder="••••••••••••"
@@ -419,6 +421,7 @@ export const AdminMediaTab: React.FC<AdminMediaTabProps> = ({
                 </label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={vercelBlobToken}
                   onChange={(e) => setVercelBlobToken(e.target.value)}
                   placeholder="vercel_blob_rw_..."
