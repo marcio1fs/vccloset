@@ -330,6 +330,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#FAF7F2] border border-[#E6DDD0]">
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={mpAccessToken}
                   onChange={(e) => setMpAccessToken(e.target.value)}
                   placeholder="Access Token (APP_USR-... ou TEST-...)"
@@ -337,6 +338,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
                 />
                 <input
                   type="text"
+                  autoComplete="off"
                   value={mpPublicKey}
                   onChange={(e) => setMpPublicKey(e.target.value)}
                   placeholder="Public Key"
@@ -344,6 +346,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
                 />
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={mpWebhookSecret}
                   onChange={(e) => setMpWebhookSecret(e.target.value)}
                   placeholder="Assinatura Secreta Webhook (Opcional)"
@@ -356,6 +359,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#FAF7F2] border border-[#E6DDD0]">
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={asaasApiKey}
                   onChange={(e) => setAsaasApiKey(e.target.value)}
                   placeholder="Asaas API Key ($aact_...)"
@@ -375,6 +379,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
                 </select>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={asaasWebhookToken}
                   onChange={(e) => setAsaasWebhookToken(e.target.value)}
                   placeholder="Token de Autenticação do Webhook"
@@ -387,6 +392,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-[#FAF7F2] border border-[#E6DDD0]">
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={stripeSecretKey}
                   onChange={(e) => setStripeSecretKey(e.target.value)}
                   placeholder="Stripe Secret Key (sk_live_... ou sk_test_...)"
@@ -394,6 +400,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
                 />
                 <input
                   type="password"
+                  autoComplete="new-password"
                   value={stripeWebhookSecret}
                   onChange={(e) => setStripeWebhookSecret(e.target.value)}
                   placeholder="Stripe Webhook Secret (whsec_...)"

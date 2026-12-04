@@ -4,12 +4,16 @@
   "version": "2.0.0",
   "description": "VC Closet — Plataforma E-commerce de Moda Feminina com Painel Administrativo & SQLite",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "dev": "NODE_NO_WARNINGS=1 tsx server/index.ts",
-    "build": "tsc -b && vite build",
+    "build:api": "esbuild server/vercel-entry.ts --bundle --platform=node --target=node20 --format=esm --packages=external --banner:js=\"process.env.VCCLOSET_SERVERLESS='1';\" --outfile=api/index.js",
+    "build": "tsc -b && vite build && npm run build:api",
     "start": "NODE_ENV=production NODE_NO_WARNINGS=1 tsx server/index.ts",
     "db:migrate": "NODE_NO_WARNINGS=1 tsx server/migrate-neon.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc -b"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

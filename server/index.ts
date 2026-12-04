@@ -39,7 +39,7 @@ import {
   updateOrderAtomic,
   updateProductInventoryRecord,
   updateProductRecord,
-} from './db.ts';
+} from './db';
 import {
   CardPaymentInput,
   getPaymentConfigStatus,
@@ -50,12 +50,12 @@ import {
   verifyInternalWebhookSignature,
   verifyMercadoPagoSignature,
   verifyStripeWebhookSignature,
-} from './payments.ts';
+} from './payments';
 import {
   getStorageConfigStatus,
   uploadProductMedia,
-} from './storage.ts';
-import { CATEGORY_LABELS } from '../src/data/catalog.ts';
+} from './storage';
+import { CATEGORY_LABELS } from '../src/data/catalog';
 import {
   ALL_SIZES,
   AdminDashboardStats,
@@ -63,7 +63,7 @@ import {
   OrderStatus,
   PaymentTransactionStatus,
   SizeCode,
-} from '../src/types/shop.ts';
+} from '../src/types/shop';
 
 const JWT_SECRET =
   process.env.JWT_SECRET || 'vccloset-atelier-jwt-secret-key-2026';
@@ -106,18 +106,67 @@ export async function buildApiExpressApp() {
   await initDatabase();
 
   const app = express();
-  app.use(
-    express.json({
-      limit: '10mb',
-      verify: (req, _res, buf) => {
-        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
-      },
-    })
-  );
 
-  const uploadsDir = path.resolve(process.cwd(), 'public/uploads');
-  if (fs.existsSync(uploadsDir)) {
-    app.use('/uploads', express.static(uploadsDir));
+  const jsonParser = express.json({
+    limit: '10mb',
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
+
+  // Serverless-safe JSON body normalizer (handles pre-parsed Vercel `@vercel/node` req.body + Express 5 undefined body)
+  app.use((req, res, next) => {
+    const incoming = req as Request & { rawBody?: string; body?: unknown };
+    if (
+      incoming.body !== undefined &&
+      incoming.body !== null &&
+      typeof incoming.body === 'object' &&
+      !Buffer.isBuffer(incoming.body)
+    ) {
+      if (!incoming.rawBody) {
+        try {
+          incoming.rawBody = JSON.stringify(incoming.body);
+        } catch {
+          incoming.rawBody = '';
+        }
+      }
+      next();
+      return;
+    }
+
+    if (Buffer.isBuffer(incoming.body) || typeof incoming.body === 'string') {
+      const raw = Buffer.isBuffer(incoming.body)
+        ? incoming.body.toString('utf8')
+        : incoming.body;
+      incoming.rawBody = raw;
+      try {
+        incoming.body = raw.trim() ? JSON.parse(raw) : {};
+      } catch {
+        incoming.body = {};
+      }
+      next();
+      return;
+    }
+
+    jsonParser(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: 'Corpo JSON da requisição inválido.' });
+        return;
+      }
+      if (req.body === undefined) {
+        req.body = {};
+      }
+      next();
+    });
+  });
+
+  try {
+    const uploadsDir = path.resolve(process.cwd(), 'public/uploads');
+    if (fs.existsSync(uploadsDir)) {
+      app.use('/uploads', express.static(uploadsDir));
+    }
+  } catch {
+    // Ignore static check in serverless bundles
   }
 
   // =========================================================================
@@ -1214,6 +1263,30 @@ export async function buildApiExpressApp() {
     res.json({ requests });
   });
 
+  // Return clean JSON 404 for unknown /api/* endpoints
+  app.all('/api/{*splat}', (req, res) => {
+    res
+      .status(404)
+      .json({ error: `Rota de API não encontrada: ${req.method} ${req.path}` });
+  });
+
+  // Global JSON error handler so API routes never return raw HTML on unexpected exceptions
+  app.use(
+    (
+      err: unknown,
+      _req: Request,
+      res: Response,
+      _next: NextFunction
+    ): void => {
+      console.error('Unhandled API Error:', err);
+      if (!res.headersSent) {
+        const message =
+          err instanceof Error ? err.message : 'Erro interno no servidor.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   return app;
 }
 
@@ -1226,7 +1299,8 @@ async function startStandaloneServer() {
   // =========================================================================
 
   if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vi' + 'te';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -1254,7 +1328,13 @@ async function startStandaloneServer() {
   });
 }
 
-if (!process.env.VERCEL) {
+const entryScript = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const isDirectServerEntry =
+  !process.env.VERCEL &&
+  process.env.VCCLOSET_SERVERLESS !== '1' &&
+  /server[\\/]index\.[jt]s$/i.test(entryScript);
+
+if (isDirectServerEntry) {
   startStandaloneServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);

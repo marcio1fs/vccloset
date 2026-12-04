@@ -3,12 +3,12 @@ import {
   CloudStorageProvider,
   MediaAssetDTO,
   StorageConfigStatusDTO,
-} from '../src/types/shop.ts';
+} from '../src/types/shop';
 import {
   getStorageSettingsMap,
   listMediaAssets,
   saveMediaAssetRecord,
-} from './db.ts';
+} from './db';
 
 function slugifyName(name: string): string {
   return name
