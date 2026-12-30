@@ -46,7 +46,6 @@ import {
   initiateOrderPayment,
   processPaymentWebhookEvent,
   resolvePaymentConfig,
-  signInternalWebhookPayload,
   verifyInternalWebhookSignature,
   verifyMercadoPagoSignature,
   verifyStripeWebhookSignature,
@@ -56,6 +55,7 @@ import {
   uploadProductMedia,
 } from './storage';
 import { CATEGORY_LABELS } from '../src/data/catalog';
+import { readAdminSeedFromEnv } from './admin-seed';
 import {
   ALL_SIZES,
   AdminDashboardStats,
@@ -65,8 +65,21 @@ import {
   SizeCode,
 } from '../src/types/shop';
 
-const JWT_SECRET =
-  process.env.JWT_SECRET || 'vccloset-atelier-jwt-secret-key-2026';
+function requireSecret(name: string): string {
+  const value = process.env[name] || '';
+  if (value.length < 32) {
+    throw new Error(
+      `${name} ausente ou curto demais (mínimo 32 caracteres). Defina-o no ambiente (ex.: openssl rand -hex 32); não há valor padrão.`
+    );
+  }
+  return value;
+}
+
+const JWT_SECRET = requireSecret('JWT_SECRET');
+// Validated at startup too: internal Pix webhooks must never run unsigned.
+requireSecret('PAYMENT_WEBHOOK_SECRET');
+// Throws if ADMIN_EMAIL/ADMIN_PASSWORD are half-configured or too weak.
+readAdminSeedFromEnv();
 const PORT = Number(process.env.PORT || 5173);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -330,11 +343,30 @@ export async function buildApiExpressApp() {
       });
 
       let finalOrder = result.order;
-      if (payResult.synchronouslyApproved) {
+      if (
+        payResult.synchronouslyApproved &&
+        payResult.payment.status === 'approved'
+      ) {
         const updated = await updateOrderAtomic(result.order.id, {
           status: 'pago',
         });
         if (updated) finalOrder = updated;
+      } else if (payResult.payment.status === 'rejected') {
+        // Card not confirmed by any gateway: cancel (restocks) instead of
+        // leaving a "paid-looking" or stock-holding order behind.
+        const updated = await updateOrderAtomic(result.order.id, {
+          status: 'cancelado',
+        });
+        if (updated) finalOrder = updated;
+        res.status(402).json({
+          error:
+            payResult.gatewayWarning ||
+            'Pagamento não aprovado. O pedido não foi pago.',
+          order: { ...finalOrder, payment: payResult.payment },
+          payment: payResult.payment,
+          gatewayWarning: payResult.gatewayWarning,
+        });
+        return;
       }
 
       res.status(201).json({
@@ -379,51 +411,8 @@ export async function buildApiExpressApp() {
     }
   });
 
-  // Sandbox / Homologação Signed Webhook Simulator (executes real HMAC verification)
-  app.post('/api/payments/:id/simulate-webhook', async (req, res) => {
-    const txKey = String(req.params.id);
-    const tx = await findPaymentTransactionFlexible(txKey);
-    if (!tx) {
-      res.status(404).json({ error: 'Transação não encontrada.' });
-      return;
-    }
-    if (!tx.isSandbox) {
-      res.status(403).json({
-        error:
-          'Simulador disponível apenas para transações em modo Sandbox/Homologação.',
-      });
-      return;
-    }
-
-    const simulatedPayload = {
-      event: 'pix.payment.approved',
-      transactionId: tx.id,
-      externalId: tx.externalId,
-      orderId: tx.orderId,
-      status: 'approved',
-      settledAt: new Date().toISOString(),
-    };
-    const raw = JSON.stringify(simulatedPayload);
-    const signature = await signInternalWebhookPayload(raw);
-    const valid = await verifyInternalWebhookSignature(raw, signature);
-
-    const outcome = await processPaymentWebhookEvent({
-      gateway: tx.gateway,
-      eventType: simulatedPayload.event,
-      identifier: tx.id,
-      mappedStatus: 'approved',
-      signatureValid: valid,
-      authorizationCode: `E2E-${Date.now().toString().slice(-8)}`,
-      rawPayload: simulatedPayload,
-    });
-
-    res.json({
-      ok: outcome.ok,
-      signatureVerified: valid,
-      payment: outcome.payment,
-      order: outcome.order,
-    });
-  });
+  // (Removed) There is no public payment simulator: a Pix order is only
+  // approved by a signed gateway webhook or by an authenticated admin.
 
   // Unified Signed Payment Webhook (POST /api/webhooks/payment)
   app.post('/api/webhooks/payment', async (req, res) => {
@@ -442,7 +431,17 @@ export async function buildApiExpressApp() {
     };
     const identifier =
       body.transactionId || body.externalId || body.orderId || '';
-    const mappedStatus: PaymentTransactionStatus = body.status || 'approved';
+    const allowedStatuses: PaymentTransactionStatus[] = [
+      'pending',
+      'approved',
+      'rejected',
+      'refunded',
+      'expired',
+    ];
+    const mappedStatus: PaymentTransactionStatus =
+      valid && body.status && allowedStatuses.includes(body.status)
+        ? body.status
+        : 'pending';
 
     const outcome = await processPaymentWebhookEvent({
       gateway: 'atelier-pix',
@@ -479,7 +478,7 @@ export async function buildApiExpressApp() {
       secret: cfg.mpWebhookSecret,
     });
 
-    let mappedStatus: PaymentTransactionStatus = 'approved';
+    let mappedStatus: PaymentTransactionStatus = 'pending';
     if (cfg.mpAccessToken && dataId && sigValid) {
       try {
         const mpCheck = await fetch(
@@ -501,10 +500,8 @@ export async function buildApiExpressApp() {
           }
         }
       } catch {
-        // Fallback to payload status if offline
+        // Provider API unreachable: stay 'pending', never trust the payload.
       }
-    } else if (body.status === 'rejected' || body.status === 'cancelled') {
-      mappedStatus = 'rejected';
     }
 
     const outcome = await processPaymentWebhookEvent({
@@ -527,9 +524,8 @@ export async function buildApiExpressApp() {
   app.post('/api/webhooks/asaas', async (req, res) => {
     const cfg = await resolvePaymentConfig();
     const headerToken = req.headers['asaas-access-token'] as string | undefined;
-    const sigValid = cfg.asaasWebhookToken
-      ? headerToken === cfg.asaasWebhookToken
-      : true;
+    const sigValid = Boolean(cfg.asaasWebhookToken) &&
+      headerToken === cfg.asaasWebhookToken;
 
     const body = req.body as {
       event?: string;

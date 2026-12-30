@@ -56,7 +56,7 @@ export function generateBcbPixBrCode(params: {
   txid: string;
   description?: string;
 }): string {
-  const cleanKey = params.pixKey.trim() || 'financeiro@vccloset.com.br';
+  const cleanKey = params.pixKey.trim();
   const cleanName =
     normalizeAscii(params.merchantName || 'VC CLOSET MODA', 25) ||
     'VC CLOSET MODA';
@@ -156,18 +156,15 @@ export async function resolvePaymentConfig(): Promise<ResolvedPaymentConfig> {
   const stripeWebhookSecret =
     process.env.STRIPE_WEBHOOK_SECRET || dbMap.stripeWebhookSecret || '';
 
-  const pixKey =
-    process.env.PIX_KEY || dbMap.pixKey || 'financeiro@vccloset.com.br';
+  const pixKey = process.env.PIX_KEY || dbMap.pixKey || '';
   const merchantName =
     process.env.PIX_MERCHANT_NAME ||
     dbMap.merchantName ||
     'VC CLOSET MODA FEMININA';
   const merchantCity =
     process.env.PIX_MERCHANT_CITY || dbMap.merchantCity || 'ITAPETINGA';
-  const webhookSecret =
-    process.env.PAYMENT_WEBHOOK_SECRET ||
-    dbMap.webhookSecret ||
-    'vccloset-webhook-hmac-secret-2026';
+  // Internal webhook secret: environment only, no hardcoded/DB fallback.
+  const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET || '';
 
   const preferred = (dbMap.activeGateway ||
     process.env.PAYMENT_GATEWAY ||
@@ -493,19 +490,23 @@ export async function initiateOrderPayment(params: {
       }
 
       if (order.paymentMethod === 'pix') {
-        const brCode = generateBcbPixBrCode({
-          pixKey: cfg.pixKey,
-          merchantName: cfg.merchantName,
-          merchantCity: cfg.merchantCity,
-          amount: order.total,
-          txid: order.id.replace(/[^A-Za-z0-9]/g, ''),
-          description: `Pedido ${order.id}`,
-        });
-        const qrDataUrl = await QRCode.toDataURL(brCode, {
-          margin: 1,
-          width: 320,
-          color: { dark: '#1B1715', light: '#FFFFFF' },
-        });
+        const brCode = cfg.pixKey
+          ? generateBcbPixBrCode({
+              pixKey: cfg.pixKey,
+              merchantName: cfg.merchantName,
+              merchantCity: cfg.merchantCity,
+              amount: order.total,
+              txid: order.id.replace(/[^A-Za-z0-9]/g, ''),
+              description: `Pedido ${order.id}`,
+            })
+          : '';
+        const qrDataUrl = brCode
+          ? await QRCode.toDataURL(brCode, {
+              margin: 1,
+              width: 320,
+              color: { dark: '#1B1715', light: '#FFFFFF' },
+            })
+          : null;
 
         const saved = await savePaymentTransactionRecord({
           id: txId,
@@ -517,7 +518,7 @@ export async function initiateOrderPayment(params: {
           installments: 1,
           status: stJson.status === 'succeeded' ? 'approved' : 'pending',
           pixQrCodeBase64: qrDataUrl,
-          pixCopyPaste: brCode,
+          pixCopyPaste: brCode || null,
           pixExpiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
           isSandbox: cfg.stripeSecretKey.startsWith('sk_test_'),
           paidAt:
@@ -538,25 +539,34 @@ export async function initiateOrderPayment(params: {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. BUILT-IN BCB EMVCo BR CODE PIX + INSTANT CARD AUTHORIZER (ZERO-KEY READY)
+  // 4. BUILT-IN BCB EMVCo BR CODE PIX (real merchant Pix key; confirmation is
+  //    manual/admin or via signed webhook — never auto-approved locally)
   // ---------------------------------------------------------------------------
   if (order.paymentMethod === 'pix') {
     const cleanOrderRef = order.id.replace(/[^A-Za-z0-9]/g, '');
     const externalTxId = `E90400888${Date.now().toString().slice(-10)}${cleanOrderRef}`;
-    const brCode = generateBcbPixBrCode({
-      pixKey: cfg.pixKey,
-      merchantName: cfg.merchantName,
-      merchantCity: cfg.merchantCity,
-      amount: order.total,
-      txid: `${cleanOrderRef}${Date.now().toString().slice(-6)}`,
-      description: `Pedido ${order.id}`,
-    });
+    const brCode = cfg.pixKey
+      ? generateBcbPixBrCode({
+          pixKey: cfg.pixKey,
+          merchantName: cfg.merchantName,
+          merchantCity: cfg.merchantCity,
+          amount: order.total,
+          txid: `${cleanOrderRef}${Date.now().toString().slice(-6)}`,
+          description: `Pedido ${order.id}`,
+        })
+      : '';
+    if (!cfg.pixKey) {
+      gatewayWarning =
+        'Chave Pix da loja não configurada (PIX_KEY): pedido registrado como pendente, sem QR Code. Fale com a loja para concluir o pagamento.';
+    }
 
-    const qrDataUrl = await QRCode.toDataURL(brCode, {
-      margin: 1,
-      width: 320,
-      color: { dark: '#1B1715', light: '#FFFFFF' },
-    });
+    const qrDataUrl = brCode
+      ? await QRCode.toDataURL(brCode, {
+          margin: 1,
+          width: 320,
+          color: { dark: '#1B1715', light: '#FFFFFF' },
+        })
+      : null;
 
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
@@ -570,9 +580,9 @@ export async function initiateOrderPayment(params: {
       installments: 1,
       status: 'pending',
       pixQrCodeBase64: qrDataUrl,
-      pixCopyPaste: brCode,
+      pixCopyPaste: brCode || null,
       pixExpiresAt: expiresAt,
-      isSandbox: true,
+      isSandbox: false,
       paidAt: null,
     });
 
@@ -583,13 +593,14 @@ export async function initiateOrderPayment(params: {
     };
   }
 
-  // Credit Card Authorization (1x to 6x interest-free)
+  // Credit card: no gateway above confirmed this charge (gateway missing,
+  // failed, or card flow not implemented for it). NEVER approve locally:
+  // record the attempt as rejected so the order is not marked as paid.
   const rawDigits = (card?.cardNumber || '').replace(/\D/g, '');
-  const cardLast4 =
-    rawDigits.length >= 4 ? rawDigits.slice(-4) : '4242';
+  const cardLast4 = rawDigits.length >= 4 ? rawDigits.slice(-4) : null;
   const cardBrand = detectBrandServer(rawDigits);
-  const authCode = `NSU-${Math.floor(100000 + Math.random() * 900000)}`;
-  const nowIso = new Date().toISOString();
+  const cardWarning =
+    'Pagamento com cartão não aprovado: nenhum gateway confirmou a transação. O pedido não foi pago — pague via Pix ou fale com a loja.';
 
   const savedCardTx = await savePaymentTransactionRecord({
     id: txId,
@@ -599,18 +610,20 @@ export async function initiateOrderPayment(params: {
     method: 'cartao',
     amount: order.total,
     installments,
-    status: 'approved',
+    status: 'rejected',
     cardBrand,
     cardLast4,
-    authorizationCode: authCode,
-    isSandbox: !cfg.configuredViaEnv,
-    paidAt: nowIso,
+    authorizationCode: null,
+    isSandbox: false,
+    paidAt: null,
   });
 
   return {
     payment: savedCardTx,
-    synchronouslyApproved: true,
-    gatewayWarning,
+    synchronouslyApproved: false,
+    gatewayWarning: gatewayWarning
+      ? `${gatewayWarning} ${cardWarning}`
+      : cardWarning,
   };
 }
 
@@ -618,12 +631,28 @@ export async function initiateOrderPayment(params: {
 // CRYPTOGRAPHIC WEBHOOK SIGNATURE VERIFICATION & SETTLEMENT
 // =============================================================================
 
+function requireWebhookSecret(secret: string): string {
+  if (!secret || secret.length < 32) {
+    throw new Error(
+      'PAYMENT_WEBHOOK_SECRET ausente ou curto demais (mínimo 32 caracteres). Defina-o no ambiente.'
+    );
+  }
+  return secret;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export async function signInternalWebhookPayload(
   rawBody: string
 ): Promise<string> {
   const cfg = await resolvePaymentConfig();
   return crypto
-    .createHmac('sha256', cfg.webhookSecret)
+    .createHmac('sha256', requireWebhookSecret(cfg.webhookSecret))
     .update(rawBody)
     .digest('hex');
 }
@@ -633,11 +662,13 @@ export async function verifyInternalWebhookSignature(
   signatureHeader?: string
 ): Promise<boolean> {
   if (!signatureHeader) return false;
-  const expected = await signInternalWebhookPayload(rawBody);
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(signatureHeader.trim(), 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  try {
+    const expected = await signInternalWebhookPayload(rawBody);
+    return safeEqual(expected, signatureHeader.trim());
+  } catch {
+    // No/short PAYMENT_WEBHOOK_SECRET configured: fail closed.
+    return false;
+  }
 }
 
 export function verifyMercadoPagoSignature(params: {
@@ -646,7 +677,7 @@ export function verifyMercadoPagoSignature(params: {
   dataId?: string;
   secret: string;
 }): boolean {
-  if (!params.secret) return true; // No secret configured by merchant yet
+  if (!params.secret) return false; // Fail closed: no secret, no webhook
   if (!params.xSignature) return false;
 
   const parts = Object.fromEntries(
@@ -669,7 +700,7 @@ export function verifyMercadoPagoSignature(params: {
     .createHmac('sha256', params.secret)
     .update(manifest)
     .digest('hex');
-  return computed === v1;
+  return safeEqual(computed, v1);
 }
 
 export function verifyStripeWebhookSignature(params: {
@@ -677,7 +708,7 @@ export function verifyStripeWebhookSignature(params: {
   stripeSignature?: string;
   secret: string;
 }): boolean {
-  if (!params.secret) return true;
+  if (!params.secret) return false; // Fail closed: no secret, no webhook
   if (!params.stripeSignature) return false;
 
   const pairs = params.stripeSignature.split(',').map((s) => s.trim().split('='));
@@ -690,7 +721,7 @@ export function verifyStripeWebhookSignature(params: {
     .createHmac('sha256', params.secret)
     .update(signedPayload)
     .digest('hex');
-  return expected === v1;
+  return safeEqual(expected, v1);
 }
 
 export async function processPaymentWebhookEvent(input: {

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, KeyRound, Lock, Mail, Sparkles } from 'lucide-react';
+import { ArrowLeft, KeyRound, Lock, Mail } from 'lucide-react';
 
 interface AdminLoginProps {
   onLoginSuccess: (
@@ -10,8 +10,8 @@ interface AdminLoginProps {
 }
 
 export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess }) => {
-  const [email, setEmail] = useState('admin@vccloset.com.br');
-  const [password, setPassword] = useState('vccloset2026');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -72,29 +72,6 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess }) => {
             <span className="text-[10px] uppercase tracking-[0.26em] text-[#9E533E] font-semibold mt-1 block">
               Painel Administrativo & Estoque
             </span>
-          </div>
-
-          {/* Quick Demo Credentials Helper */}
-          <div className="mt-5 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E6DDD0] flex items-center justify-between gap-3">
-            <div className="text-xs">
-              <p className="font-semibold text-[#1B1715] flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-[#9E533E]" />
-                <span>Acesso Demonstrativo Lojista</span>
-              </p>
-              <p className="text-[11px] text-[#6E655F] mt-0.5">
-                admin@vccloset.com.br • Senha: <strong>vccloset2026</strong>
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setEmail('admin@vccloset.com.br');
-                setPassword('vccloset2026');
-              }}
-              className="px-2.5 py-1.5 rounded-lg bg-[#F3EDE4] hover:bg-[#E6DDD0] text-[11px] font-semibold text-[#1B1715] shrink-0"
-            >
-              Preencher
-            </button>
           </div>
 
           <form

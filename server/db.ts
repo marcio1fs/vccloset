@@ -30,6 +30,7 @@ import {
   WebhookEventDTO,
 } from '../src/types/shop';
 import { NEON_SCHEMA_SQL } from './schema-sql';
+import { readAdminSeedFromEnv } from './admin-seed';
 import { memStore } from './memory-store';
 
 const { Pool } = pg;
@@ -320,24 +321,35 @@ async function initPostgresSchemaAndSeed(pool: pg.Pool): Promise<void> {
     }
   }
 
-  // Ensure default admin exists
+  // Admin bootstrap: ONLY from ADMIN_EMAIL/ADMIN_PASSWORD env, and only when
+  // the admins table is empty. No default credential is ever created.
   const admRes = await pool.query<{ c: string }>(
     'SELECT COUNT(*)::text AS c FROM admins'
   );
   if (Number(admRes.rows[0]?.c || 0) === 0) {
-    const hash = bcrypt.hashSync('vccloset2026', 10);
-    await pool.query(
-      `INSERT INTO admins (name, email, password_hash, role)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING`,
-      ['Diretoria VC Closet', 'admin@vccloset.com.br', hash, 'administradora']
-    );
+    const seed = readAdminSeedFromEnv();
+    if (seed) {
+      await pool.query(
+        `INSERT INTO admins (name, email, password_hash, role)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING`,
+        [seed.name, seed.email, bcrypt.hashSync(seed.password, 10), 'administradora']
+      );
+    } else {
+      console.warn(
+        '⚠️ Nenhum admin cadastrado e ADMIN_EMAIL/ADMIN_PASSWORD não definidos: painel sem acesso até rodar o seed (npm run seed:admin).'
+      );
+    }
   }
 
   // Seed initial sample orders if empty so customer tracking & admin are populated out of the box
   const ordRes = await pool.query<{ c: string }>(
     'SELECT COUNT(*)::text AS c FROM orders'
   );
-  if (Number(ordRes.rows[0]?.c || 0) === 0 && PRODUCTS.length >= 2) {
+  if (
+    process.env.SEED_SAMPLE_DATA === '1' &&
+    Number(ordRes.rows[0]?.c || 0) === 0 &&
+    PRODUCTS.length >= 2
+  ) {
     const p1 = PRODUCTS[0];
     const p2 = PRODUCTS[1];
     await pool.query(
@@ -631,19 +643,25 @@ async function initSqliteFallback(): Promise<void> {
     .prepare('SELECT COUNT(*) as c FROM admins')
     .get() as { c: number };
   if (adminCount.c === 0) {
-    const hash = bcrypt.hashSync('vccloset2026', 10);
-    sqliteDb
-      .prepare(
-        `INSERT INTO admins (name, email, password_hash, role, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(
-        'Diretoria VC Closet',
-        'admin@vccloset.com.br',
-        hash,
-        'administradora',
-        now
+    const seed = readAdminSeedFromEnv();
+    if (seed) {
+      sqliteDb
+        .prepare(
+          `INSERT INTO admins (name, email, password_hash, role, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(
+          seed.name,
+          seed.email,
+          bcrypt.hashSync(seed.password, 10),
+          'administradora',
+          now
+        );
+    } else {
+      console.warn(
+        '⚠️ Nenhum admin cadastrado e ADMIN_EMAIL/ADMIN_PASSWORD não definidos: painel sem acesso até rodar o seed (npm run seed:admin).'
       );
+    }
   }
 
   const prodCount = sqliteDb
@@ -718,7 +736,11 @@ async function initSqliteFallback(): Promise<void> {
   const sampleCheck = sqliteDb
     .prepare("SELECT COUNT(*) as c FROM orders WHERE id = 'VC-8421'")
     .get() as { c: number };
-  if (sampleCheck.c === 0 && PRODUCTS.length >= 2) {
+  if (
+    process.env.SEED_SAMPLE_DATA === '1' &&
+    sampleCheck.c === 0 &&
+    PRODUCTS.length >= 2
+  ) {
     const p1 = PRODUCTS[0];
     const p2 = PRODUCTS[1];
     const twoDaysAgo = new Date(Date.now() - 2 * 86400 * 1000).toISOString();
@@ -842,6 +864,56 @@ export async function findAdminByEmail(email: string): Promise<{
       }
     | undefined;
   return row || null;
+}
+
+// Manual admin seed / password rotation (npm run seed:admin).
+// Creates the ADMIN_EMAIL admin or resets its password hash. Never prints
+// the password. Existing admins with other e-mails are left untouched:
+// delete the old default account in the database if it still exists.
+export async function upsertAdminFromEnv(): Promise<{
+  email: string;
+  engine: string;
+}> {
+  const seed = readAdminSeedFromEnv();
+  if (!seed) {
+    throw new Error(
+      'Defina ADMIN_EMAIL e ADMIN_PASSWORD no ambiente para criar/rotacionar o admin.'
+    );
+  }
+  const passwordHash = bcrypt.hashSync(seed.password, 10);
+  if (activeEngine === 'postgresql' && pgPool) {
+    await pgPool.query(
+      `INSERT INTO admins (name, email, password_hash, role)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (email) DO UPDATE
+         SET name = EXCLUDED.name,
+             password_hash = EXCLUDED.password_hash,
+             role = EXCLUDED.role`,
+      [seed.name, seed.email, passwordHash, 'administradora']
+    );
+    return { email: seed.email, engine: 'postgresql' };
+  }
+  if (backendDriver === 'memory' || !sqliteDb) {
+    memStore.upsertAdmin(seed);
+    return { email: seed.email, engine: 'memory' };
+  }
+  getSqlite()
+    .prepare(
+      `INSERT INTO admins (name, email, password_hash, role, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(email) DO UPDATE SET
+         name = excluded.name,
+         password_hash = excluded.password_hash,
+         role = excluded.role`
+    )
+    .run(
+      seed.name,
+      seed.email,
+      passwordHash,
+      'administradora',
+      new Date().toISOString()
+    );
+  return { email: seed.email, engine: 'sqlite' };
 }
 
 function mapProductRecord(

@@ -729,10 +729,10 @@ export const CustomerOrdersPage: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
+                        disabled={!order.payment?.pixCopyPaste}
                         onClick={() =>
                           handleCopy(
-                            order.payment?.pixCopyPaste ||
-                              '00020126580014br.gov.bcb.pix0125financeiro@vccloset.com.br',
+                            order.payment?.pixCopyPaste || '',
                             'Código PIX EMV Copia e Cola copiado!'
                           )
                         }
@@ -740,28 +740,6 @@ export const CustomerOrdersPage: React.FC = () => {
                       >
                         Copiar PIX Copia e Cola
                       </button>
-
-                      {order.payment?.isSandbox && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const r = await fetch(
-                              `/api/payments/${order.payment!.id}/simulate-webhook`,
-                              { method: 'POST' }
-                            );
-                            if (r.ok) {
-                              showToast(
-                                'Webhook PIX confirmado!',
-                                `Pedido #${order.id} aprovado automaticamente.`
-                              );
-                              await performLookup(queryInput || order.id, true);
-                            }
-                          }}
-                          className="px-3.5 py-2.5 rounded-xl bg-[#2D6A4F] hover:bg-[#23533D] text-white text-xs font-semibold"
-                        >
-                          Simular Webhook Banco
-                        </button>
-                      )}
                     </div>
                   </div>
                 )}
