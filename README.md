@@ -6,12 +6,15 @@ Projetada com arquitetura *Mobile-First* **100% responsiva para Smartphones, Tab
 
 ---
 
-## Acesso Rápido ao Painel Administrativo (`/admin`)
+## Acesso ao Painel Administrativo (`/admin`)
 
-Clique no botão **"Admin"** no topo da loja (ou acesse `/admin` diretamente):
+Não existe conta/senha padrão. O admin é criado somente a partir do ambiente:
 
-- **E-mail:** `admin@vccloset.com.br`
-- **Senha:** `vccloset2026`
+1. Defina no `.env` (ou nas variáveis do provedor): `ADMIN_EMAIL` e `ADMIN_PASSWORD` (mínimo 12 caracteres) — com a tabela de admins vazia, o seed é automático na inicialização.
+2. Para criar ou **rotacionar a senha** de um admin já existente: `npm run seed:admin` (lê as mesmas variáveis). Depois da rotação, remova `ADMIN_PASSWORD` do ambiente.
+3. Se uma conta antiga com a senha demonstrativa ainda existir no banco, rotacione-a com o passo 2 (mesmo e-mail) ou apague-a no banco — trocar só o código não altera contas já criadas.
+
+Variáveis obrigatórias para o servidor iniciar (sem valor padrão, mínimo 32 caracteres; gere com `openssl rand -hex 32`): `JWT_SECRET` e `PAYMENT_WEBHOOK_SECRET`.
 
 ---
 
@@ -24,7 +27,7 @@ Clique no botão **"Admin"** no topo da loja (ou acesse `/admin` diretamente):
   - **Desktop (`1024px+`):** Hero editorial assimétrico, compra rápida por tamanho (`PP–GG`) no *hover* dos cards e Lookbook interativo com *hotspots*.
 - **Provador Virtual Inteligente:** Calcula e destaca o tamanho recomendado (`PP–GG`) da cliente em toda a loja.
 - **Fila "Avise-me Quando Chegar":** Ao clicar em um tamanho esgotado na ficha do produto, a cliente registra seu contato direto para a fila de reposição do painel administrativo.
-- **Checkout Real com PIX Dinâmico (QR Code EMVCo BCB) + Cartão 6x + Webhooks:**
+- **Checkout com PIX Dinâmico (QR Code EMVCo BCB) + Webhooks assinados:** cartão só é aprovado se um gateway configurado confirmar a cobrança; sem gateway, o cartão é recusado (nunca aprovado localmente) e o Pix da chave da loja fica pendente até confirmação manual do admin ou webhook assinado.
   - Gera **QR Code PIX escaneável** padrão Banco Central (`EMV® QRCPS-MPM` + checksum `CRC16-CCITT`) com cronômetro de expiração e *polling* em tempo real.
   - Suporte nativo em `server/payments.ts` para **Mercado Pago**, **Asaas**, **Stripe** e **PIX Nativo BCB**, com receptores de *Webhook* autenticados por HMAC (`POST /api/webhooks/mercadopago`, `/api/webhooks/asaas`, `/api/webhooks/stripe` e `/api/webhooks/payment`) que aprovam o pedido automaticamente no banco **Neon PostgreSQL**.
 
@@ -69,10 +72,13 @@ Para funcionar perfeitamente em plataformas *serverless* com sistema de arquivos
 
 ## Configuração do Banco Neon PostgreSQL
 
-1. Copie `.env.example` para `.env` e informe sua `DATABASE_URL` do Neon:
+1. Copie `.env.example` para `.env` e informe sua `DATABASE_URL` do Neon, os segredos obrigatórios e o admin inicial:
    ```env
-   DATABASE_URL="postgresql://usuario:senha@ep-seu-projeto-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
-   JWT_SECRET="seu-segredo-jwt"
+   DATABASE_URL=postgresql://usuario:senha@host:5432/banco?sslmode=require
+   JWT_SECRET=<openssl rand -hex 32>
+   PAYMENT_WEBHOOK_SECRET=<openssl rand -hex 32>
+   ADMIN_EMAIL=voce@exemplo.com
+   ADMIN_PASSWORD=<senha forte, mínimo 12 caracteres>
    ```
 2. Na inicialização (`npm run dev` ou `npm start`), o servidor conecta automaticamente ao **Neon PostgreSQL**, cria todas as tabelas (`db/neon-schema.sql`) e popula o catálogo inicial caso o banco esteja vazio.
 3. Você também pode rodar a migração manualmente via CLI:

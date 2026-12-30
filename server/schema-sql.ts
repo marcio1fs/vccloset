@@ -184,14 +184,8 @@ CREATE INDEX IF NOT EXISTS idx_payment_tx_order_id ON payment_transactions(order
 CREATE INDEX IF NOT EXISTS idx_payment_tx_external_id ON payment_transactions(external_id);
 CREATE INDEX IF NOT EXISTS idx_webhook_events_created_at ON webhook_events(created_at DESC);
 
-INSERT INTO admins (name, email, password_hash, role)
-VALUES (
-  'Diretoria VC Closet',
-  'admin@vccloset.com.br',
-  '$2b$10$hHby9rDX8IQj5DPAQTaoaO7b76KUgUWWQ/RwAfE6jYwYKtC4kBE5G',
-  'administradora'
-)
-ON CONFLICT (email) DO NOTHING;
+-- Sem admin padrão: crie/rotacione o admin via ADMIN_EMAIL/ADMIN_PASSWORD
+-- (seed automático em tabela vazia ou npm run seed:admin).
 
 INSERT INTO coupons (code, discount_percent, min_subtotal, description, is_active, usage_count)
 VALUES

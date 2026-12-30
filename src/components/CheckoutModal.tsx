@@ -14,7 +14,6 @@ import {
   ShieldCheck,
   Truck,
   X,
-  Zap,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import { PaymentTransactionDTO } from '../types/shop';
@@ -73,7 +72,6 @@ export const CheckoutModal: React.FC = () => {
   const [copiedPix, setCopiedPix] = useState(false);
   const [secondsRemaining, setSecondsRemaining] = useState(900);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isSimulatingWebhook, setIsSimulatingWebhook] = useState(false);
 
   // Live 15-minute countdown + Automatic Webhook Polling when waiting for PIX
   useEffect(() => {
@@ -216,8 +214,21 @@ export const CheckoutModal: React.FC = () => {
         newOrderId;
       localStorage.setItem(CUSTOMER_LOOKUP_STORAGE_KEY, preferredLookup);
 
+      if (data.payment?.status === 'rejected') {
+        showToast(
+          'Pagamento não aprovado',
+          data.gatewayWarning ||
+            'O pedido não foi pago. Tente via Pix ou fale com a loja.'
+        );
+        await refreshStorefront();
+        return;
+      }
+
       clearCart();
       await refreshStorefront();
+      if (data.gatewayWarning) {
+        showToast('Atenção', data.gatewayWarning);
+      }
 
       if (
         paymentMethod === 'pix' &&
@@ -225,40 +236,19 @@ export const CheckoutModal: React.FC = () => {
         data.payment.status === 'pending'
       ) {
         setStep('aguardando-pix');
-      } else {
+      } else if (data.payment?.status === 'approved') {
         setStep('confirmado');
+      } else {
+        showToast(
+          'Pedido registrado como pendente',
+          'Aguardando confirmação do pagamento.'
+        );
+        setStep('aguardando-pix');
       }
     } catch {
       showToast('Erro de conexão', 'Tente novamente em instantes.');
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const handleSimulatePixWebhook = async () => {
-    if (!activePayment) return;
-    setIsSimulatingWebhook(true);
-    try {
-      const res = await fetch(
-        `/api/payments/${activePayment.id}/simulate-webhook`,
-        { method: 'POST' }
-      );
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        setActivePayment(data.payment);
-        setStep('confirmado');
-        showToast(
-          'Webhook PIX recebido!',
-          `Assinatura HMAC validada • Pedido #${orderCode} aprovado no banco.`
-        );
-        await refreshStorefront();
-      } else {
-        showToast('Aviso', data.error || 'Não foi possível simular webhook.');
-      }
-    } catch {
-      showToast('Erro ao disparar webhook', 'Verifique sua conexão.');
-    } finally {
-      setIsSimulatingWebhook(false);
     }
   };
 
@@ -658,32 +648,6 @@ export const CheckoutModal: React.FC = () => {
                   </div>
                 )}
               </div>
-
-              {/* Sandbox Webhook Simulator so Merchant/Customer can test instant auto-approval */}
-              {activePayment.isSandbox && (
-                <div className="p-3.5 rounded-2xl bg-[#EAF4EE] border border-[#2D6A4F]/30 text-left flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-bold text-[#2D6A4F] flex items-center gap-1">
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>Modo Homologação / Teste Instantâneo</span>
-                    </p>
-                    <p className="text-[11px] text-[#1B1715]/80">
-                      Dispare um Webhook HMAC assinado para aprovar este PIX em
-                      tempo real no banco Neon.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isSimulatingWebhook}
-                    onClick={() => void handleSimulatePixWebhook()}
-                    className="px-4 py-2.5 rounded-xl bg-[#2D6A4F] hover:bg-[#23533D] text-white text-xs font-semibold shrink-0 transition-colors"
-                  >
-                    {isSimulatingWebhook
-                      ? 'Validando Webhook...'
-                      : 'Simular Pagamento no Banco'}
-                  </button>
-                </div>
-              )}
 
               <div className="flex items-center justify-center gap-4 text-xs text-[#6E655F] pt-1">
                 <Clock className="w-3.5 h-3.5" />

@@ -13,7 +13,8 @@
     "build": "tsc -b && vite build && npm run build:api",
     "start": "NODE_ENV=production NODE_NO_WARNINGS=1 tsx server/index.ts",
     "db:migrate": "NODE_NO_WARNINGS=1 tsx server/migrate-neon.ts",
-    "lint": "tsc -b"
+    "lint": "tsc -b",
+    "seed:admin": "NODE_NO_WARNINGS=1 tsx server/seed-admin.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

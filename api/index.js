@@ -518,14 +518,8 @@ CREATE INDEX IF NOT EXISTS idx_payment_tx_order_id ON payment_transactions(order
 CREATE INDEX IF NOT EXISTS idx_payment_tx_external_id ON payment_transactions(external_id);
 CREATE INDEX IF NOT EXISTS idx_webhook_events_created_at ON webhook_events(created_at DESC);
 
-INSERT INTO admins (name, email, password_hash, role)
-VALUES (
-  'Diretoria VC Closet',
-  'admin@vccloset.com.br',
-  '$2b$10$hHby9rDX8IQj5DPAQTaoaO7b76KUgUWWQ/RwAfE6jYwYKtC4kBE5G',
-  'administradora'
-)
-ON CONFLICT (email) DO NOTHING;
+-- Sem admin padr\xE3o: crie/rotacione o admin via ADMIN_EMAIL/ADMIN_PASSWORD
+-- (seed autom\xE1tico em tabela vazia ou npm run seed:admin).
 
 INSERT INTO coupons (code, discount_percent, min_subtotal, description, is_active, usage_count)
 VALUES
@@ -535,18 +529,41 @@ VALUES
 ON CONFLICT (code) DO NOTHING;
 `;
 
+// server/admin-seed.ts
+function readAdminSeedFromEnv() {
+  const email = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || "";
+  if (!email && !password) return null;
+  if (!email || !password) {
+    throw new Error(
+      "ADMIN_EMAIL e ADMIN_PASSWORD devem ser definidos juntos (ou nenhum dos dois)."
+    );
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("ADMIN_EMAIL inv\xE1lido.");
+  }
+  if (password.length < 12) {
+    throw new Error("ADMIN_PASSWORD deve ter pelo menos 12 caracteres.");
+  }
+  return {
+    name: (process.env.ADMIN_NAME || "").trim() || "Administradora",
+    email,
+    password
+  };
+}
+
 // server/memory-store.ts
 import bcrypt from "bcryptjs";
-var DEFAULT_ADMIN_HASH = "$2b$10$hHby9rDX8IQj5DPAQTaoaO7b76KUgUWWQ/RwAfE6jYwYKtC4kBE5G";
-var admins = [
+var adminSeed = readAdminSeedFromEnv();
+var admins = adminSeed ? [
   {
     id: 1,
-    name: "Diretoria VC Closet",
-    email: "admin@vccloset.com.br",
-    password_hash: DEFAULT_ADMIN_HASH || bcrypt.hashSync("vccloset2026", 10),
+    name: adminSeed.name,
+    email: adminSeed.email,
+    password_hash: bcrypt.hashSync(adminSeed.password, 10),
     role: "administradora"
   }
-];
+] : [];
 var products = PRODUCTS.map((p) => {
   const stockMap = {
     ...INITIAL_STOCK_BY_PRODUCT[p.id] || {
@@ -607,7 +624,7 @@ var twoDaysAgo = new Date(Date.now() - 2 * 86400 * 1e3).toISOString();
 var sixHoursAgo = new Date(Date.now() - 6 * 3600 * 1e3).toISOString();
 var eighteenDaysAgo = new Date(Date.now() - 18 * 86400 * 1e3).toISOString();
 var twelveDaysAgo = new Date(Date.now() - 12 * 86400 * 1e3).toISOString();
-var orders = PRODUCTS.length >= 2 ? [
+var orders = process.env.SEED_SAMPLE_DATA === "1" && PRODUCTS.length >= 2 ? [
   {
     id: "VC-8421",
     customerName: "Mariana Alves",
@@ -697,6 +714,25 @@ var memStore = {
     return admins.find(
       (a) => a.email.trim().toLowerCase() === email.trim().toLowerCase()
     ) || null;
+  },
+  upsertAdmin(seed) {
+    const existing = admins.find(
+      (a) => a.email.trim().toLowerCase() === seed.email
+    );
+    const passwordHash = bcrypt.hashSync(seed.password, 10);
+    if (existing) {
+      existing.name = seed.name;
+      existing.password_hash = passwordHash;
+      existing.role = "administradora";
+    } else {
+      admins.push({
+        id: admins.reduce((max, a) => Math.max(max, a.id), 0) + 1,
+        name: seed.name,
+        email: seed.email,
+        password_hash: passwordHash,
+        role: "administradora"
+      });
+    }
   },
   getProducts(onlyActive = false) {
     const list = products.map(recomputeProductStock);
@@ -1247,17 +1283,23 @@ async function initPostgresSchemaAndSeed(pool) {
     "SELECT COUNT(*)::text AS c FROM admins"
   );
   if (Number(admRes.rows[0]?.c || 0) === 0) {
-    const hash = bcrypt2.hashSync("vccloset2026", 10);
-    await pool.query(
-      `INSERT INTO admins (name, email, password_hash, role)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING`,
-      ["Diretoria VC Closet", "admin@vccloset.com.br", hash, "administradora"]
-    );
+    const seed = readAdminSeedFromEnv();
+    if (seed) {
+      await pool.query(
+        `INSERT INTO admins (name, email, password_hash, role)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING`,
+        [seed.name, seed.email, bcrypt2.hashSync(seed.password, 10), "administradora"]
+      );
+    } else {
+      console.warn(
+        "\u26A0\uFE0F Nenhum admin cadastrado e ADMIN_EMAIL/ADMIN_PASSWORD n\xE3o definidos: painel sem acesso at\xE9 rodar o seed (npm run seed:admin)."
+      );
+    }
   }
   const ordRes = await pool.query(
     "SELECT COUNT(*)::text AS c FROM orders"
   );
-  if (Number(ordRes.rows[0]?.c || 0) === 0 && PRODUCTS.length >= 2) {
+  if (process.env.SEED_SAMPLE_DATA === "1" && Number(ordRes.rows[0]?.c || 0) === 0 && PRODUCTS.length >= 2) {
     const p1 = PRODUCTS[0];
     const p2 = PRODUCTS[1];
     await pool.query(
@@ -1532,17 +1574,23 @@ async function initSqliteFallback() {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const adminCount = sqliteDb.prepare("SELECT COUNT(*) as c FROM admins").get();
   if (adminCount.c === 0) {
-    const hash = bcrypt2.hashSync("vccloset2026", 10);
-    sqliteDb.prepare(
-      `INSERT INTO admins (name, email, password_hash, role, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-    ).run(
-      "Diretoria VC Closet",
-      "admin@vccloset.com.br",
-      hash,
-      "administradora",
-      now
-    );
+    const seed = readAdminSeedFromEnv();
+    if (seed) {
+      sqliteDb.prepare(
+        `INSERT INTO admins (name, email, password_hash, role, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+      ).run(
+        seed.name,
+        seed.email,
+        bcrypt2.hashSync(seed.password, 10),
+        "administradora",
+        now
+      );
+    } else {
+      console.warn(
+        "\u26A0\uFE0F Nenhum admin cadastrado e ADMIN_EMAIL/ADMIN_PASSWORD n\xE3o definidos: painel sem acesso at\xE9 rodar o seed (npm run seed:admin)."
+      );
+    }
   }
   const prodCount = sqliteDb.prepare("SELECT COUNT(*) as c FROM products").get();
   if (prodCount.c === 0) {
@@ -1607,7 +1655,7 @@ async function initSqliteFallback() {
     insC.run("SOLARE20", 20, 950, "20% OFF VIP na Cole\xE7\xE3o C\xE1psula acima de R$ 950", 4, now);
   }
   const sampleCheck = sqliteDb.prepare("SELECT COUNT(*) as c FROM orders WHERE id = 'VC-8421'").get();
-  if (sampleCheck.c === 0 && PRODUCTS.length >= 2) {
+  if (process.env.SEED_SAMPLE_DATA === "1" && sampleCheck.c === 0 && PRODUCTS.length >= 2) {
     const p1 = PRODUCTS[0];
     const p2 = PRODUCTS[1];
     const twoDaysAgo2 = new Date(Date.now() - 2 * 86400 * 1e3).toISOString();
@@ -3556,7 +3604,7 @@ function computeCrc16Ccitt(payload) {
   return crc.toString(16).toUpperCase().padStart(4, "0");
 }
 function generateBcbPixBrCode(params) {
-  const cleanKey = params.pixKey.trim() || "financeiro@vccloset.com.br";
+  const cleanKey = params.pixKey.trim();
   const cleanName = normalizeAscii(params.merchantName || "VC CLOSET MODA", 25) || "VC CLOSET MODA";
   const cleanCity = normalizeAscii(params.merchantCity || "ITAPETINGA", 15) || "ITAPETINGA";
   const cleanTxid = params.txid.replace(/[^A-Za-z0-9]/g, "").slice(0, 25) || "VCCLOSET01";
@@ -3610,10 +3658,10 @@ async function resolvePaymentConfig() {
   const stripeSecretKey = process.env.STRIPE_SECRET_KEY || dbMap.stripeSecretKey || "";
   const stripePublishableKey = process.env.STRIPE_PUBLISHABLE_KEY || dbMap.stripePublishableKey || "";
   const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || dbMap.stripeWebhookSecret || "";
-  const pixKey = process.env.PIX_KEY || dbMap.pixKey || "financeiro@vccloset.com.br";
+  const pixKey = process.env.PIX_KEY || dbMap.pixKey || "";
   const merchantName = process.env.PIX_MERCHANT_NAME || dbMap.merchantName || "VC CLOSET MODA FEMININA";
   const merchantCity = process.env.PIX_MERCHANT_CITY || dbMap.merchantCity || "ITAPETINGA";
-  const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET || dbMap.webhookSecret || "vccloset-webhook-hmac-secret-2026";
+  const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET || "";
   const preferred = dbMap.activeGateway || process.env.PAYMENT_GATEWAY || "";
   let activeGateway = "atelier-pix";
   if (preferred === "mercadopago" && mpAccessToken) {
@@ -3825,19 +3873,19 @@ async function initiateOrderPayment(params) {
         throw new Error(stJson.error?.message || `Stripe HTTP ${stRes.status}`);
       }
       if (order.paymentMethod === "pix") {
-        const brCode = generateBcbPixBrCode({
+        const brCode = cfg.pixKey ? generateBcbPixBrCode({
           pixKey: cfg.pixKey,
           merchantName: cfg.merchantName,
           merchantCity: cfg.merchantCity,
           amount: order.total,
           txid: order.id.replace(/[^A-Za-z0-9]/g, ""),
           description: `Pedido ${order.id}`
-        });
-        const qrDataUrl = await QRCode.toDataURL(brCode, {
+        }) : "";
+        const qrDataUrl = brCode ? await QRCode.toDataURL(brCode, {
           margin: 1,
           width: 320,
           color: { dark: "#1B1715", light: "#FFFFFF" }
-        });
+        }) : null;
         const saved = await savePaymentTransactionRecord({
           id: txId,
           orderId: order.id,
@@ -3848,7 +3896,7 @@ async function initiateOrderPayment(params) {
           installments: 1,
           status: stJson.status === "succeeded" ? "approved" : "pending",
           pixQrCodeBase64: qrDataUrl,
-          pixCopyPaste: brCode,
+          pixCopyPaste: brCode || null,
           pixExpiresAt: new Date(Date.now() + 15 * 60 * 1e3).toISOString(),
           isSandbox: cfg.stripeSecretKey.startsWith("sk_test_"),
           paidAt: stJson.status === "succeeded" ? (/* @__PURE__ */ new Date()).toISOString() : null
@@ -3866,19 +3914,22 @@ async function initiateOrderPayment(params) {
   if (order.paymentMethod === "pix") {
     const cleanOrderRef = order.id.replace(/[^A-Za-z0-9]/g, "");
     const externalTxId = `E90400888${Date.now().toString().slice(-10)}${cleanOrderRef}`;
-    const brCode = generateBcbPixBrCode({
+    const brCode = cfg.pixKey ? generateBcbPixBrCode({
       pixKey: cfg.pixKey,
       merchantName: cfg.merchantName,
       merchantCity: cfg.merchantCity,
       amount: order.total,
       txid: `${cleanOrderRef}${Date.now().toString().slice(-6)}`,
       description: `Pedido ${order.id}`
-    });
-    const qrDataUrl = await QRCode.toDataURL(brCode, {
+    }) : "";
+    if (!cfg.pixKey) {
+      gatewayWarning = "Chave Pix da loja n\xE3o configurada (PIX_KEY): pedido registrado como pendente, sem QR Code. Fale com a loja para concluir o pagamento.";
+    }
+    const qrDataUrl = brCode ? await QRCode.toDataURL(brCode, {
       margin: 1,
       width: 320,
       color: { dark: "#1B1715", light: "#FFFFFF" }
-    });
+    }) : null;
     const expiresAt = new Date(Date.now() + 15 * 60 * 1e3).toISOString();
     const saved = await savePaymentTransactionRecord({
       id: txId,
@@ -3890,9 +3941,9 @@ async function initiateOrderPayment(params) {
       installments: 1,
       status: "pending",
       pixQrCodeBase64: qrDataUrl,
-      pixCopyPaste: brCode,
+      pixCopyPaste: brCode || null,
       pixExpiresAt: expiresAt,
-      isSandbox: true,
+      isSandbox: false,
       paidAt: null
     });
     return {
@@ -3902,10 +3953,9 @@ async function initiateOrderPayment(params) {
     };
   }
   const rawDigits = (card?.cardNumber || "").replace(/\D/g, "");
-  const cardLast4 = rawDigits.length >= 4 ? rawDigits.slice(-4) : "4242";
+  const cardLast4 = rawDigits.length >= 4 ? rawDigits.slice(-4) : null;
   const cardBrand = detectBrandServer(rawDigits);
-  const authCode = `NSU-${Math.floor(1e5 + Math.random() * 9e5)}`;
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const cardWarning = "Pagamento com cart\xE3o n\xE3o aprovado: nenhum gateway confirmou a transa\xE7\xE3o. O pedido n\xE3o foi pago \u2014 pague via Pix ou fale com a loja.";
   const savedCardTx = await savePaymentTransactionRecord({
     id: txId,
     orderId: order.id,
@@ -3914,33 +3964,48 @@ async function initiateOrderPayment(params) {
     method: "cartao",
     amount: order.total,
     installments,
-    status: "approved",
+    status: "rejected",
     cardBrand,
     cardLast4,
-    authorizationCode: authCode,
-    isSandbox: !cfg.configuredViaEnv,
-    paidAt: nowIso
+    authorizationCode: null,
+    isSandbox: false,
+    paidAt: null
   });
   return {
     payment: savedCardTx,
-    synchronouslyApproved: true,
-    gatewayWarning
+    synchronouslyApproved: false,
+    gatewayWarning: gatewayWarning ? `${gatewayWarning} ${cardWarning}` : cardWarning
   };
+}
+function requireWebhookSecret(secret) {
+  if (!secret || secret.length < 32) {
+    throw new Error(
+      "PAYMENT_WEBHOOK_SECRET ausente ou curto demais (m\xEDnimo 32 caracteres). Defina-o no ambiente."
+    );
+  }
+  return secret;
+}
+function safeEqual(a, b) {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 async function signInternalWebhookPayload(rawBody) {
   const cfg = await resolvePaymentConfig();
-  return crypto.createHmac("sha256", cfg.webhookSecret).update(rawBody).digest("hex");
+  return crypto.createHmac("sha256", requireWebhookSecret(cfg.webhookSecret)).update(rawBody).digest("hex");
 }
 async function verifyInternalWebhookSignature(rawBody, signatureHeader) {
   if (!signatureHeader) return false;
-  const expected = await signInternalWebhookPayload(rawBody);
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(signatureHeader.trim(), "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  try {
+    const expected = await signInternalWebhookPayload(rawBody);
+    return safeEqual(expected, signatureHeader.trim());
+  } catch {
+    return false;
+  }
 }
 function verifyMercadoPagoSignature(params) {
-  if (!params.secret) return true;
+  if (!params.secret) return false;
   if (!params.xSignature) return false;
   const parts = Object.fromEntries(
     params.xSignature.split(",").map((kv) => {
@@ -3957,10 +4022,10 @@ function verifyMercadoPagoSignature(params) {
     `ts:${ts};`
   ].join("");
   const computed = crypto.createHmac("sha256", params.secret).update(manifest).digest("hex");
-  return computed === v1;
+  return safeEqual(computed, v1);
 }
 function verifyStripeWebhookSignature(params) {
-  if (!params.secret) return true;
+  if (!params.secret) return false;
   if (!params.stripeSignature) return false;
   const pairs = params.stripeSignature.split(",").map((s) => s.trim().split("="));
   const t = pairs.find(([k]) => k === "t")?.[1];
@@ -3968,7 +4033,7 @@ function verifyStripeWebhookSignature(params) {
   if (!t || !v1) return false;
   const signedPayload = `${t}.${params.rawBody}`;
   const expected = crypto.createHmac("sha256", params.secret).update(signedPayload).digest("hex");
-  return expected === v1;
+  return safeEqual(expected, v1);
 }
 async function processPaymentWebhookEvent(input) {
   if (!input.signatureValid) {
@@ -4262,7 +4327,18 @@ async function uploadProductMedia(input) {
 }
 
 // server/index.ts
-var JWT_SECRET = process.env.JWT_SECRET || "vccloset-atelier-jwt-secret-key-2026";
+function requireSecret(name) {
+  const value = process.env[name] || "";
+  if (value.length < 32) {
+    throw new Error(
+      `${name} ausente ou curto demais (m\xEDnimo 32 caracteres). Defina-o no ambiente (ex.: openssl rand -hex 32); n\xE3o h\xE1 valor padr\xE3o.`
+    );
+  }
+  return value;
+}
+var JWT_SECRET = requireSecret("JWT_SECRET");
+requireSecret("PAYMENT_WEBHOOK_SECRET");
+readAdminSeedFromEnv();
 var PORT = Number(process.env.PORT || 5173);
 var IS_PROD = process.env.NODE_ENV === "production";
 function requireAdmin(req, res, next) {
@@ -4447,11 +4523,23 @@ async function buildApiExpressApp() {
         card
       });
       let finalOrder = result.order;
-      if (payResult.synchronouslyApproved) {
+      if (payResult.synchronouslyApproved && payResult.payment.status === "approved") {
         const updated = await updateOrderAtomic(result.order.id, {
           status: "pago"
         });
         if (updated) finalOrder = updated;
+      } else if (payResult.payment.status === "rejected") {
+        const updated = await updateOrderAtomic(result.order.id, {
+          status: "cancelado"
+        });
+        if (updated) finalOrder = updated;
+        res.status(402).json({
+          error: payResult.gatewayWarning || "Pagamento n\xE3o aprovado. O pedido n\xE3o foi pago.",
+          order: { ...finalOrder, payment: payResult.payment },
+          payment: payResult.payment,
+          gatewayWarning: payResult.gatewayWarning
+        });
+        return;
       }
       res.status(201).json({
         order: { ...finalOrder, payment: payResult.payment },
@@ -4487,53 +4575,20 @@ async function buildApiExpressApp() {
       res.status(500).json({ error: "Erro ao consultar status do pagamento." });
     }
   });
-  app.post("/api/payments/:id/simulate-webhook", async (req, res) => {
-    const txKey = String(req.params.id);
-    const tx = await findPaymentTransactionFlexible(txKey);
-    if (!tx) {
-      res.status(404).json({ error: "Transa\xE7\xE3o n\xE3o encontrada." });
-      return;
-    }
-    if (!tx.isSandbox) {
-      res.status(403).json({
-        error: "Simulador dispon\xEDvel apenas para transa\xE7\xF5es em modo Sandbox/Homologa\xE7\xE3o."
-      });
-      return;
-    }
-    const simulatedPayload = {
-      event: "pix.payment.approved",
-      transactionId: tx.id,
-      externalId: tx.externalId,
-      orderId: tx.orderId,
-      status: "approved",
-      settledAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    const raw = JSON.stringify(simulatedPayload);
-    const signature = await signInternalWebhookPayload(raw);
-    const valid = await verifyInternalWebhookSignature(raw, signature);
-    const outcome = await processPaymentWebhookEvent({
-      gateway: tx.gateway,
-      eventType: simulatedPayload.event,
-      identifier: tx.id,
-      mappedStatus: "approved",
-      signatureValid: valid,
-      authorizationCode: `E2E-${Date.now().toString().slice(-8)}`,
-      rawPayload: simulatedPayload
-    });
-    res.json({
-      ok: outcome.ok,
-      signatureVerified: valid,
-      payment: outcome.payment,
-      order: outcome.order
-    });
-  });
   app.post("/api/webhooks/payment", async (req, res) => {
     const rawBody = req.rawBody || JSON.stringify(req.body || {});
     const sig = req.headers["x-vccloset-signature"];
     const valid = await verifyInternalWebhookSignature(rawBody, sig);
     const body = req.body;
     const identifier = body.transactionId || body.externalId || body.orderId || "";
-    const mappedStatus = body.status || "approved";
+    const allowedStatuses = [
+      "pending",
+      "approved",
+      "rejected",
+      "refunded",
+      "expired"
+    ];
+    const mappedStatus = valid && body.status && allowedStatuses.includes(body.status) ? body.status : "pending";
     const outcome = await processPaymentWebhookEvent({
       gateway: "atelier-pix",
       eventType: body.event || "payment.updated",
@@ -4560,7 +4615,7 @@ async function buildApiExpressApp() {
       dataId,
       secret: cfg.mpWebhookSecret
     });
-    let mappedStatus = "approved";
+    let mappedStatus = "pending";
     if (cfg.mpAccessToken && dataId && sigValid) {
       try {
         const mpCheck = await fetch(
@@ -4580,8 +4635,6 @@ async function buildApiExpressApp() {
         }
       } catch {
       }
-    } else if (body.status === "rejected" || body.status === "cancelled") {
-      mappedStatus = "rejected";
     }
     const outcome = await processPaymentWebhookEvent({
       gateway: "mercadopago",
@@ -4600,7 +4653,7 @@ async function buildApiExpressApp() {
   app.post("/api/webhooks/asaas", async (req, res) => {
     const cfg = await resolvePaymentConfig();
     const headerToken = req.headers["asaas-access-token"];
-    const sigValid = cfg.asaasWebhookToken ? headerToken === cfg.asaasWebhookToken : true;
+    const sigValid = Boolean(cfg.asaasWebhookToken) && headerToken === cfg.asaasWebhookToken;
     const body = req.body;
     const event = body.event || "PAYMENT_CONFIRMED";
     let mappedStatus = "pending";

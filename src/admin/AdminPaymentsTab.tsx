@@ -67,7 +67,7 @@ export const AdminPaymentsTab: React.FC<AdminPaymentsTabProps> = ({
       paymentConfig?.activeGateway || 'atelier-pix'
     );
   const [pixKey, setPixKey] = useState(
-    paymentConfig?.pixKey || 'financeiro@vccloset.com.br'
+    paymentConfig?.pixKey || ''
   );
   const [merchantName, setMerchantName] = useState(
     paymentConfig?.merchantName || 'VC CLOSET MODA FEMININA'

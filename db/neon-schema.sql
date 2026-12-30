@@ -188,15 +188,8 @@ CREATE INDEX IF NOT EXISTS idx_orders_customer_cpf ON orders(customer_cpf);
 CREATE INDEX IF NOT EXISTS idx_exchange_requests_order_id ON exchange_requests(order_id);
 CREATE INDEX IF NOT EXISTS idx_restock_notified ON restock_requests(notified, created_at DESC);
 
--- Conta administrativa inicial (admin@vccloset.com.br / vccloset2026)
-INSERT INTO admins (name, email, password_hash, role)
-VALUES (
-  'Diretoria VC Closet',
-  'admin@vccloset.com.br',
-  '$2b$10$hHby9rDX8IQj5DPAQTaoaO7b76KUgUWWQ/RwAfE6jYwYKtC4kBE5G',
-  'administradora'
-)
-ON CONFLICT (email) DO NOTHING;
+-- Sem admin padrão: crie/rotacione o admin via ADMIN_EMAIL/ADMIN_PASSWORD
+-- (seed automático em tabela vazia ou npm run seed:admin).
 
 -- Cupons iniciais
 INSERT INTO coupons (code, discount_percent, min_subtotal, description, is_active, usage_count)

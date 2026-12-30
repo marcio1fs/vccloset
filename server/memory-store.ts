@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs';
+import { AdminSeed, readAdminSeedFromEnv } from './admin-seed';
 import {
   CATEGORY_LABELS,
   INITIAL_STOCK_BY_PRODUCT,
@@ -36,18 +37,19 @@ interface AdminRow {
   role: string;
 }
 
-const DEFAULT_ADMIN_HASH =
-  '$2b$10$hHby9rDX8IQj5DPAQTaoaO7b76KUgUWWQ/RwAfE6jYwYKtC4kBE5G'; // vccloset2026
-
-const admins: AdminRow[] = [
-  {
-    id: 1,
-    name: 'Diretoria VC Closet',
-    email: 'admin@vccloset.com.br',
-    password_hash: DEFAULT_ADMIN_HASH || bcrypt.hashSync('vccloset2026', 10),
-    role: 'administradora',
-  },
-];
+// No default admin: only an admin defined via ADMIN_EMAIL/ADMIN_PASSWORD exists.
+const adminSeed = readAdminSeedFromEnv();
+const admins: AdminRow[] = adminSeed
+  ? [
+      {
+        id: 1,
+        name: adminSeed.name,
+        email: adminSeed.email,
+        password_hash: bcrypt.hashSync(adminSeed.password, 10),
+        role: 'administradora',
+      },
+    ]
+  : [];
 
 const products: Product[] = PRODUCTS.map((p) => {
   const stockMap: Record<SizeCode, number> = {
@@ -113,7 +115,7 @@ const eighteenDaysAgo = new Date(Date.now() - 18 * 86400 * 1000).toISOString();
 const twelveDaysAgo = new Date(Date.now() - 12 * 86400 * 1000).toISOString();
 
 const orders: OrderDTO[] =
-  PRODUCTS.length >= 2
+  process.env.SEED_SAMPLE_DATA === '1' && PRODUCTS.length >= 2
     ? [
         {
           id: 'VC-8421',
@@ -213,6 +215,26 @@ export const memStore = {
         (a) => a.email.trim().toLowerCase() === email.trim().toLowerCase()
       ) || null
     );
+  },
+
+  upsertAdmin(seed: AdminSeed): void {
+    const existing = admins.find(
+      (a) => a.email.trim().toLowerCase() === seed.email
+    );
+    const passwordHash = bcrypt.hashSync(seed.password, 10);
+    if (existing) {
+      existing.name = seed.name;
+      existing.password_hash = passwordHash;
+      existing.role = 'administradora';
+    } else {
+      admins.push({
+        id: admins.reduce((max, a) => Math.max(max, a.id), 0) + 1,
+        name: seed.name,
+        email: seed.email,
+        password_hash: passwordHash,
+        role: 'administradora',
+      });
+    }
   },
 
   getProducts(onlyActive = false): Product[] {
